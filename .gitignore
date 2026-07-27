@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+
+# Local/private project mappings
+configs/local*.json
+configs/*private*.json
+
+# Generated knowledge bases and scan outputs
+WikiLab/
+**/WikiLab/
+outputs/
+tmp/
+*.log
+
+# Editor and OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

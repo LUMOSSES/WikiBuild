@@ -1,0 +1,4 @@
+interface:
+  display_name: "Build Wiki"
+  short_description: "Build WikiLab docs and machine indexes for Maven and Vue/Spark projects."
+  default_prompt: "Use $build-wiki to build or incrementally update this project's WikiLab knowledge base."

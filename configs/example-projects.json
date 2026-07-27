@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "description": "Example project mappings. Copy this file to configs/local-projects.json and edit local paths.",
+  "projects": [
+    {
+      "name": "demo-frontend",
+      "kind": "frontend",
+      "root": "../examples/demo-frontend",
+      "wiki_project": "demo-frontend",
+      "wiki_dir": "../WikiLab/demo-frontend",
+      "scanner": "scripts/scan_frontend_project.py",
+      "framework_hints": ["Vue", "Spark or Vue CLI"]
+    },
+    {
+      "name": "demo-backend",
+      "kind": "backend",
+      "root": "../examples/demo-backend",
+      "wiki_project": "demo-backend",
+      "wiki_dir": "../WikiLab/demo-backend",
+      "scanner": "scripts/scan_maven_project.py",
+      "framework_hints": ["Maven", "Spring Boot"]
+    }
+  ]
+}
