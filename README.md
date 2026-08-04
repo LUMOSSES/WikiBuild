@@ -6,6 +6,7 @@ It is inspired by CodeWiki-style structured documentation, but it is not a full 
 
 - Run deterministic scanners locally.
 - Generate machine-readable project indexes.
+- Generate evidence-first Markdown entry pages from scanner facts.
 - Use those indexes to reduce LLM context cost.
 - Split documentation work into A2A-friendly task plans.
 - Let a strong planner model review work while cheaper executor models handle bounded tasks.
@@ -85,6 +86,13 @@ python scripts/scan_frontend_project.py --project-config configs/local-projects.
 
 `configs/local*.json` is ignored by git.
 
+## Current Scanner Capabilities
+
+- Backend scanner recognizes Spring MVC mapping annotations and custom annotations that end with `Mapping`, such as `WinPostMapping`.
+- Backend scanner resolves common Java string constants such as `ApiPath.X` and `ApiPathConstants.X` into concrete `/api/...` paths when possible.
+- Frontend scanner extracts route paths, API request strings, component/page/store/API service roles, imports, and external package hints.
+- Both scanners generate lightweight Markdown entry pages under `wiki/modules/` plus project overview/schema pages.
+
 ## Install As A Skill
 
 Codex:
@@ -123,7 +131,8 @@ This is useful when a large repository would otherwise force every model call to
 
 - The scanners are heuristic and dependency-free; they do not build a full AST.
 - Frontend route/API extraction is best-effort.
-- Backend API extraction handles literal Spring mapping paths and common constant references, but it does not resolve constants.
+- Backend API extraction handles literal mapping paths and common constant references, but unusual dynamic path construction can remain unresolved.
+- Cross-project frontend-to-backend call chains require explicit service mappings, logs, gateway config, or source review; WikiBuild does not infer them from nothing.
 - Very large `component-index.json` files should be searched or split before model ingestion.
 - There is no UI yet.
 

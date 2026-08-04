@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Scan a Maven multi-module Java project into WikiLab machine-readable facts.
 
 This script is intentionally deterministic and dependency-free. It does not
@@ -44,14 +44,7 @@ CORE_NAME_HINTS = (
     "DTO",
     "VO",
 )
-API_ANNOTATIONS = (
-    "RequestMapping",
-    "GetMapping",
-    "PostMapping",
-    "PutMapping",
-    "DeleteMapping",
-    "PatchMapping",
-)
+MAPPING_ANNOTATION_RE = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*Mapping)\s*(?:\(([^)]{0,800})\))?")
 ROLE_RULES = [
     ("Controller", ("Controller", "RestController")),
     ("Service", ("Service", "ServiceImpl")),
@@ -130,15 +123,23 @@ def main() -> int:
     previous_hashes_path = sources_dir / "file-hashes.json"
     previous_hashes = read_json(previous_hashes_path).get("files", {})
 
-    modules = []
-    current_hashes: dict[str, str] = {}
-    changed_modules: list[str] = []
-
+    module_specs = []
+    all_java_files: list[Path] = []
     for module_name in root_pom.modules:
         module_path = root / module_name
         module_pom = read_pom(module_path / "pom.xml") if (module_path / "pom.xml").exists() else empty_pom(module_path / "pom.xml", module_name)
         java_files = collect_java_files(module_path)
-        class_facts = [scan_java_file(root, path) for path in java_files]
+        module_specs.append((module_name, module_path, module_pom, java_files))
+        all_java_files.extend(java_files)
+
+    constant_index = build_string_constant_index(root, all_java_files)
+
+    modules = []
+    current_hashes: dict[str, str] = {}
+    changed_modules: list[str] = []
+
+    for module_name, module_path, module_pom, java_files in module_specs:
+        class_facts = [scan_java_file(root, path, constant_index) for path in java_files]
         class_facts = [fact for fact in class_facts if fact]
         class_facts = [attach_component_id(module_name, fact) for fact in class_facts]
         candidates = select_core_candidates(class_facts, args.max_candidates)
@@ -187,9 +188,9 @@ def main() -> int:
                     key=lambda item: item["component_id"],
                 ),
                 "candidate_classes": candidates,
-                "api_paths": collect_api_paths(candidates),
+                "api_paths": collect_api_paths(class_facts),
                 "changed": module_changed,
-                "wiki_page": f"wiki/模块/{safe_page_name(module_name)}.md",
+                "wiki_page": f"wiki/modules/{safe_page_name(module_name)}.md",
             }
         )
 
@@ -319,6 +320,7 @@ def main() -> int:
             "files": current_hashes,
         },
     )
+    write_markdown_scaffold(wiki_dir, root, project_name, manifest, modules, api_index, metadata, args.mode)
 
     if args.print_summary:
         print(
@@ -328,6 +330,7 @@ def main() -> int:
                     "wiki_dir": str(wiki_dir),
                     "module_count": len(modules),
                     "changed_modules": changed_modules,
+                    "api_path_count": api_index["api_path_count"],
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -408,7 +411,7 @@ def strip_ns(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def scan_java_file(root: Path, path: Path) -> dict[str, Any] | None:
+def scan_java_file(root: Path, path: Path, constant_index: dict[str, Any]) -> dict[str, Any] | None:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -419,8 +422,10 @@ def scan_java_file(root: Path, path: Path) -> dict[str, Any] | None:
     package_match = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", text, re.MULTILINE)
     package_name = package_match.group(1) if package_match else ""
     annotations = sorted(set(re.findall(r"@([A-Za-z_][A-Za-z0-9_]*)(?:\s*\(|\s|$)", text)))
+    has_mapping_annotation = "Mapping" in text
+    imports = extract_imports(text) if has_mapping_annotation else {"classes": {}, "static": {}, "static_wildcards": []}
     methods = extract_methods(text)
-    api_paths = extract_api_paths(text)
+    api_paths = extract_api_paths(text, imports, constant_index) if has_mapping_annotation else []
     role = classify_role(class_name, annotations)
 
     return {
@@ -433,6 +438,170 @@ def scan_java_file(root: Path, path: Path) -> dict[str, Any] | None:
         "api_paths": api_paths,
         "score": score_class(class_name, annotations, api_paths),
     }
+
+
+def build_string_constant_index(root: Path, java_files: list[Path]) -> dict[str, Any]:
+    raw_by_class: dict[str, dict[str, str]] = {}
+    simple_by_class: dict[str, str] = {}
+
+    for path in [item for item in java_files if is_probable_constant_file(item)]:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+
+        class_match = re.search(r"\b(?:class|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)", text)
+        if not class_match:
+            continue
+        class_name = class_match.group(1)
+        package_match = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", text, re.MULTILINE)
+        package_name = package_match.group(1) if package_match else ""
+        fq_class = f"{package_name}.{class_name}" if package_name else class_name
+        constants = extract_string_constant_exprs(text)
+        if constants:
+            raw_by_class[fq_class] = constants
+            simple_by_class[fq_class] = class_name
+
+    resolved_by_class: dict[str, dict[str, str]] = {fq_class: {} for fq_class in raw_by_class}
+    for _ in range(12):
+        changed = False
+        for fq_class, constants in raw_by_class.items():
+            for name, expr in constants.items():
+                if name in resolved_by_class[fq_class]:
+                    continue
+                value = resolve_string_expr(expr, fq_class, resolved_by_class)
+                if value is not None:
+                    resolved_by_class[fq_class][name] = value
+                    changed = True
+        if not changed:
+            break
+
+    by_fq_name: dict[str, str] = {}
+    by_simple_ref: dict[str, list[str]] = {}
+    for fq_class, constants in resolved_by_class.items():
+        simple_class = simple_by_class.get(fq_class, fq_class.rsplit(".", 1)[-1])
+        for name, value in constants.items():
+            by_fq_name[f"{fq_class}.{name}"] = value
+            by_simple_ref.setdefault(f"{simple_class}.{name}", []).append(value)
+
+    return {
+        "by_fq_name": by_fq_name,
+        "by_simple_ref": {key: sorted(set(values)) for key, values in by_simple_ref.items()},
+    }
+
+
+def is_probable_constant_file(path: Path) -> bool:
+    name = path.name.lower()
+    rel = to_posix(path).lower()
+    return (
+        any(token in name for token in ("apipath", "path", "url", "uri", "endpoint", "constant"))
+        or "/constant/" in rel
+        or "/constants/" in rel
+    )
+
+
+def extract_string_constant_exprs(text: str) -> dict[str, str]:
+    constants: dict[str, str] = {}
+    pattern = re.compile(
+        r"\b(?:public|protected|private)?\s*static\s+final\s+String\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?);",
+        re.DOTALL,
+    )
+    for match in pattern.finditer(text):
+        name = match.group(1)
+        expr = match.group(2).strip()
+        if len(expr) <= 2000:
+            constants[name] = expr
+    return constants
+
+
+def resolve_string_expr(expr: str, fq_class: str, resolved_by_class: dict[str, dict[str, str]]) -> str | None:
+    values: list[str] = []
+    for raw_part in split_java_concat(expr):
+        part = strip_java_expr_wrapper(raw_part)
+        if not part:
+            continue
+        if part.startswith('"') and part.endswith('"'):
+            literal = decode_java_string_literal(part)
+            if literal is None:
+                return None
+            values.append(literal)
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", part):
+            value = resolved_by_class.get(fq_class, {}).get(part)
+            if value is None:
+                return None
+            values.append(value)
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+", part):
+            class_ref, const_name = part.rsplit(".", 1)
+            matches = []
+            for candidate_class, constants in resolved_by_class.items():
+                if candidate_class.endswith(f".{class_ref}") or candidate_class == class_ref:
+                    value = constants.get(const_name)
+                    if value is not None:
+                        matches.append(value)
+            value = matches[0] if len(set(matches)) == 1 else None
+            if value is None:
+                return None
+            values.append(value)
+            continue
+        return None
+    return "".join(values)
+
+
+def split_java_concat(expr: str) -> list[str]:
+    parts: list[str] = []
+    buffer: list[str] = []
+    in_string = False
+    escaped = False
+    for char in expr:
+        if char == "\\" and in_string:
+            escaped = not escaped
+            buffer.append(char)
+            continue
+        if char == '"' and not escaped:
+            in_string = not in_string
+        if char == "+" and not in_string:
+            parts.append("".join(buffer).strip())
+            buffer = []
+        else:
+            buffer.append(char)
+        if char != "\\":
+            escaped = False
+    if buffer:
+        parts.append("".join(buffer).strip())
+    return parts
+
+
+def strip_java_expr_wrapper(value: str) -> str:
+    value = re.sub(r"/\*.*?\*/", "", value, flags=re.DOTALL).strip()
+    while value.startswith("(") and value.endswith(")"):
+        value = value[1:-1].strip()
+    return value
+
+
+def decode_java_string_literal(value: str) -> str | None:
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value[1:-1]
+
+
+def extract_imports(text: str) -> dict[str, Any]:
+    imports: dict[str, Any] = {"classes": {}, "static": {}, "static_wildcards": []}
+    for match in re.finditer(r"^\s*import\s+(static\s+)?([A-Za-z_][A-Za-z0-9_.]*(?:\.\*)?)\s*;", text, re.MULTILINE):
+        is_static = bool(match.group(1))
+        target = match.group(2)
+        if is_static:
+            if target.endswith(".*"):
+                imports["static_wildcards"].append(target[:-2])
+            else:
+                class_name, const_name = target.rsplit(".", 1)
+                imports["static"][const_name] = target
+        else:
+            imports["classes"][target.rsplit(".", 1)[-1]] = target
+    return imports
 
 
 def attach_component_id(module_name: str, fact: dict[str, Any]) -> dict[str, Any]:
@@ -654,9 +823,9 @@ def build_doc_plan(
         processing_order.append(module_task_id)
 
     overview_specs = [
-        ("doc:overview", "project-overview-doc", "Project Overview", "wiki/overview/project-overview.md", module_task_ids),
-        ("doc:architecture", "architecture-doc", "Architecture Overview", "wiki/architecture/architecture-overview.md", module_task_ids),
-        ("doc:concepts", "concept-glossary-doc", "Core Concepts", "wiki/concepts/core-concepts.md", module_task_ids),
+        ("doc:overview", "project-overview-doc", "Project Overview", "wiki/overview/项目总览.md", module_task_ids),
+        ("doc:architecture", "architecture-doc", "Architecture Overview", "wiki/architecture/架构总览.md", module_task_ids),
+        ("doc:concepts", "concept-glossary-doc", "Core Concepts", "wiki/concepts/核心概念.md", module_task_ids),
     ]
     for task_id, kind, title, page, depends_on in overview_specs:
         tasks.append(
@@ -728,14 +897,17 @@ def build_metadata(
         "generated_at": generated_at,
         "generator": {
             "name": "build-wiki.scan_maven_project",
-            "version": 2,
+            "version": 3,
             "capabilities": [
                 "maven-module-scan",
+                "custom-mapping-scan",
+                "java-string-constant-resolution",
                 "component-index",
                 "api-index",
                 "module-tree",
                 "doc-plan",
                 "a2a-task-contract",
+                "generated-markdown-entrypoints",
             ],
         },
         "mode": mode,
@@ -750,6 +922,301 @@ def build_metadata(
         "component_count": sum(module["component_count"] for module in modules),
         "changed_modules": changed_modules,
     }
+
+
+def write_markdown_scaffold(
+    wiki_dir: Path,
+    root: Path,
+    project_name: str,
+    manifest: dict[str, Any],
+    modules: list[dict[str, Any]],
+    api_index: dict[str, Any],
+    metadata: dict[str, Any],
+    mode: str,
+) -> None:
+    for relative_dir in ("wiki/modules", "wiki/overview", "wiki/architecture", "wiki/concepts", "wiki/decisions"):
+        (wiki_dir / relative_dir).mkdir(parents=True, exist_ok=True)
+
+    for module in modules:
+        page_path = wiki_dir / module["wiki_page"]
+        if mode == "full" or module.get("changed") or not page_path.exists():
+            page_path.parent.mkdir(parents=True, exist_ok=True)
+            page_path.write_text(render_module_page(module), encoding="utf-8")
+
+    (wiki_dir / "index.md").write_text(render_index_page(project_name, manifest, modules, api_index), encoding="utf-8")
+    (wiki_dir / "SCHEMA.md").write_text(render_schema_page(project_name), encoding="utf-8")
+    (wiki_dir / "wiki/overview/项目总览.md").write_text(render_overview_page(project_name, root, modules, metadata), encoding="utf-8")
+    (wiki_dir / "wiki/architecture/架构总览.md").write_text(render_architecture_page(project_name, modules), encoding="utf-8")
+    (wiki_dir / "wiki/concepts/核心概念.md").write_text(render_concepts_page(project_name, modules), encoding="utf-8")
+    write_legacy_notice(wiki_dir)
+    append_log(wiki_dir, project_name, mode, modules, api_index, metadata)
+
+
+def render_module_page(module: dict[str, Any]) -> str:
+    candidates = module.get("candidate_classes", [])[:12]
+    api_paths = module.get("api_paths", [])[:30]
+    role_counts: dict[str, int] = {}
+    for component in module.get("components", []):
+        role = component.get("role") or "Other"
+        role_counts[role] = role_counts.get(role, 0) + 1
+
+    lines = [
+        f"# {module['name']}",
+        "",
+        "> 这是由 build-wiki 扫描器生成的事实入口页：用于定位类、API、方法和证据文件；具体业务规则仍需回到源码复核。",
+        "",
+        "## 模块定位",
+        "",
+        f"- 模块路径：`{module.get('path') or '.'}`",
+        f"- Maven artifact：`{module.get('artifact_id') or module['name']}`",
+        f"- Java 文件数：{module.get('java_file_count', 0)}",
+        f"- 组件/类数量：{module.get('component_count', 0)}",
+        f"- API 入口数量：{len(module.get('api_paths', []))}",
+        "",
+        "## API 与入口",
+        "",
+    ]
+    if api_paths:
+        for api_path in api_paths:
+            lines.append(f"- `{api_path}`")
+        if len(module.get("api_paths", [])) > len(api_paths):
+            lines.append(f"- 其余 {len(module['api_paths']) - len(api_paths)} 条请查 `api-index.json`。")
+    else:
+        lines.append("- 扫描器未发现 Mapping 注解路径；可从 `component-index.json` 按 Controller/Service 类继续定位。")
+
+    lines.extend(["", "## 核心候选类", "", "| 类名 | 类型 | 源码 | 方法线索 | API 线索 |", "|------|------|------|------|------|"])
+    if candidates:
+        for item in candidates:
+            methods = ", ".join(f"`{method}`" for method in item.get("methods", [])[:6]) or "-"
+            api_preview = ", ".join(f"`{path}`" for path in item.get("api_paths", [])[:4]) or "-"
+            lines.append(
+                f"| {item.get('class_name', '')} | {item.get('role', 'Other')} | `{item.get('path', '')}` | {methods} | {api_preview} |"
+            )
+    else:
+        lines.append("| - | - | - | - | - |")
+
+    lines.extend(["", "## 组件分布", ""])
+    if role_counts:
+        for role, count in sorted(role_counts.items(), key=lambda pair: (-pair[1], pair[0])):
+            lines.append(f"- {role}: {count}")
+    else:
+        lines.append("- 暂无组件统计。")
+
+    dependencies = module.get("dependencies", [])[:20]
+    lines.extend(["", "## Maven 依赖", ""])
+    if dependencies:
+        for dependency in dependencies:
+            lines.append(f"- `{dependency}`")
+        if len(module.get("dependencies", [])) > len(dependencies):
+            lines.append(f"- 其余 {len(module['dependencies']) - len(dependencies)} 项请查 `module-map.json`。")
+    else:
+        lines.append("- pom 中未记录直接 dependencies，或该模块没有 pom。")
+
+    evidence = top_source_files(module)[:12]
+    lines.extend(["", "## 证据来源", ""])
+    if evidence:
+        for source in evidence:
+            lines.append(f"- `{source}`")
+    else:
+        lines.append("- 暂无候选源码。")
+
+    lines.extend(
+        [
+            "",
+            "## 未确认事项",
+            "",
+            "- 本页不声称完整业务链路，只提供定位证据；改规则、参数语义、性能瓶颈时仍应读取上方源码并运行相关测试。",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_index_page(project_name: str, manifest: dict[str, Any], modules: list[dict[str, Any]], api_index: dict[str, Any]) -> str:
+    lines = [
+        f"# {project_name} Wiki",
+        "",
+        "## 先读什么",
+        "",
+        "1. `manifest.json`：项目入口、索引位置、模块页路径。",
+        "2. `module-map.json`：按模块找候选类、依赖、API。",
+        "3. `api-index.json`：按后端路径或常量名定位 Controller/Endpoint。",
+        "4. `component-index.json`：按类名、角色、源码路径定位具体文件。",
+        "5. 只阅读相关 `wiki/modules/*.md` 和必要源码。",
+        "",
+        "## 机器索引",
+        "",
+    ]
+    for name, path in manifest.get("machine_indexes", {}).items():
+        lines.append(f"- `{name}`: `{path}`")
+
+    lines.extend(
+        [
+            "",
+            "## 当前统计",
+            "",
+            f"- 模块数：{len(modules)}",
+            f"- API 入口数：{api_index.get('api_path_count', 0)}",
+            f"- 组件/类数量：{sum(module.get('component_count', 0) for module in modules)}",
+            "",
+            "## 模块页",
+            "",
+        ]
+    )
+    for module in sorted(modules, key=lambda item: item["name"]):
+        lines.append(
+            f"- [{module['name']}]({module['wiki_page']}): "
+            f"{module.get('component_count', 0)} 类，{len(module.get('api_paths', []))} API"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_schema_page(project_name: str) -> str:
+    return "\n".join(
+        [
+            f"# {project_name} WikiLab Schema",
+            "",
+            "本目录分成机器索引和人类可读页面两层。后续 AI 接需求时，应优先检索 JSON 索引，避免全文读取大型 Markdown 或源码。",
+            "",
+            "## JSON 索引",
+            "",
+            "- `manifest.json`：入口清单和推荐读取顺序。",
+            "- `module-map.json`：模块到候选类、依赖、API 的映射。",
+            "- `component-index.json`：类/组件级事实，适合按类名、Controller、Service、DTO 搜索。",
+            "- `api-index.json`：后端 API 路径或未解析常量到源码的映射。",
+            "- `module-tree.json`：模块和组件分组，用于拆分 A2A 文档任务。",
+            "- `doc-plan.json`：可委托给便宜执行模型的结构化任务合同。",
+            "- `sources/project-scan.json`：原始扫描事实，供复核。",
+            "",
+            "## Markdown 页面",
+            "",
+            "- `index.md` 是入口，不应全文读取所有模块页。",
+            "- `wiki/modules/*.md` 是事实定位页，职责说明必须能回到源码证据。",
+            "- `wiki/overview`、`wiki/architecture`、`wiki/concepts` 是项目级导航，不能替代源码验证。",
+            "",
+        ]
+    )
+
+
+def render_overview_page(project_name: str, root: Path, modules: list[dict[str, Any]], metadata: dict[str, Any]) -> str:
+    top_api_modules = sorted(modules, key=lambda item: len(item.get("api_paths", [])), reverse=True)[:10]
+    top_size_modules = sorted(modules, key=lambda item: item.get("component_count", 0), reverse=True)[:10]
+    lines = [
+        f"# {project_name} 项目总览",
+        "",
+        "## 项目入口",
+        "",
+        f"- 源码根目录：`{root}`",
+        f"- 生成器：`{metadata.get('generator', {}).get('name', '')}` v{metadata.get('generator', {}).get('version', '')}",
+        f"- 模块数：{len(modules)}",
+        f"- 组件/类数量：{sum(module.get('component_count', 0) for module in modules)}",
+        "",
+        "## 新人阅读路径",
+        "",
+        "1. 先读 `manifest.json` 和 `module-map.json`，按需求关键词定位模块。",
+        "2. 如果需求给了 URL 或接口名，直接查 `api-index.json`。",
+        "3. 如果需求给了类名、Controller、Service、DTO，查 `component-index.json`。",
+        "4. 再读相关 `wiki/modules/*.md`，最后回到源码验证业务逻辑。",
+        "",
+        "## API 较多的模块",
+        "",
+    ]
+    for module in top_api_modules:
+        lines.append(f"- `{module['name']}`: {len(module.get('api_paths', []))} API，模块页 `{module['wiki_page']}`")
+    lines.extend(["", "## 类数量较多的模块", ""])
+    for module in top_size_modules:
+        lines.append(f"- `{module['name']}`: {module.get('component_count', 0)} 类，模块页 `{module['wiki_page']}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def render_architecture_page(project_name: str, modules: list[dict[str, Any]]) -> str:
+    role_totals: dict[str, int] = {}
+    for module in modules:
+        for component in module.get("components", []):
+            role = component.get("role") or "Other"
+            role_totals[role] = role_totals.get(role, 0) + 1
+
+    lines = [
+        f"# {project_name} 架构总览",
+        "",
+        "## 模块扫描视图",
+        "",
+        "| 模块 | 类数量 | API 数 | 候选核心类 |",
+        "|------|------:|------:|------|",
+    ]
+    for module in sorted(modules, key=lambda item: item["name"]):
+        candidates = ", ".join(item.get("class_name", "") for item in module.get("candidate_classes", [])[:4]) or "-"
+        lines.append(f"| `{module['name']}` | {module.get('component_count', 0)} | {len(module.get('api_paths', []))} | {candidates} |")
+
+    lines.extend(["", "## 角色分布", ""])
+    for role, count in sorted(role_totals.items(), key=lambda pair: (-pair[1], pair[0])):
+        lines.append(f"- {role}: {count}")
+
+    lines.extend(
+        [
+            "",
+            "## 使用边界",
+            "",
+            "- 当前架构页来自静态扫描，能说明模块、类、注解、API 入口和 Maven 依赖。",
+            "- 它不等同于精确运行时调用图；跨模块调用链和性能瓶颈仍需结合源码、日志或链路追踪复核。",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def render_concepts_page(project_name: str, modules: list[dict[str, Any]]) -> str:
+    concepts = [
+        ("Controller/Endpoint", "对外 HTTP/RPC 入口，优先在 `api-index.json` 或 Controller 角色组件中定位。"),
+        ("Service", "业务服务类，通常承载规则、编排、校验或查询逻辑。"),
+        ("Mapper/Repository", "数据访问层，适合继续定位 SQL、表或持久化对象。"),
+        ("DTO/VO/DO", "接口入参、出参或领域数据载体；参数语义通常要回到源码字段和调用处确认。"),
+        ("API 常量", "项目中大量 API 路径通过 `ApiPath.X` 等常量声明，扫描器会尽量解析成真实路径。"),
+    ]
+    lines = [f"# {project_name} 核心概念", "", "| 概念 | 定位方式 |", "|------|------|"]
+    for name, description in concepts:
+        lines.append(f"| {name} | {description} |")
+
+    modules_with_api = [module for module in modules if module.get("api_paths")]
+    lines.extend(["", "## API 入口模块", ""])
+    for module in sorted(modules_with_api, key=lambda item: len(item.get("api_paths", [])), reverse=True)[:20]:
+        lines.append(f"- `{module['name']}`: {len(module.get('api_paths', []))} 条 API，见 `{module['wiki_page']}`。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_legacy_notice(wiki_dir: Path) -> None:
+    module_dir = wiki_dir / "wiki/modules"
+    for legacy_name in ("组件", "页面", "服务"):
+        legacy_dir = wiki_dir / "wiki" / legacy_name
+        if legacy_dir.exists() and legacy_dir != module_dir:
+            notice = legacy_dir / "README.md"
+            notice.write_text(
+                "# Legacy Wiki Pages\n\n"
+                "这个目录可能来自旧版生成器。新的机器索引以 `manifest.json` 指向的 `wiki/modules/` 为准；"
+                "除非你明确要查历史文档，否则不要把这里当作当前入口。\n",
+                encoding="utf-8",
+            )
+
+
+def append_log(
+    wiki_dir: Path,
+    project_name: str,
+    mode: str,
+    modules: list[dict[str, Any]],
+    api_index: dict[str, Any],
+    metadata: dict[str, Any],
+) -> None:
+    log_path = wiki_dir / "log.md"
+    line = (
+        f"- {now_iso()} `{project_name}` {mode}: "
+        f"{len(modules)} modules, {sum(module.get('component_count', 0) for module in modules)} components, "
+        f"{api_index.get('api_path_count', 0)} API paths, generator v{metadata.get('generator', {}).get('version', '')}.\n"
+    )
+    with log_path.open("a", encoding="utf-8") as handle:
+        handle.write(line)
 
 
 def make_doc_task(
@@ -944,23 +1411,84 @@ def select_core_candidates(class_facts: list[dict[str, Any]], max_candidates: in
     ]
 
 
-def extract_api_paths(text: str) -> list[str]:
+def extract_api_paths(text: str, imports: dict[str, Any], constant_index: dict[str, Any]) -> list[str]:
     paths: list[str] = []
-    annotation_names = "|".join(API_ANNOTATIONS)
-    pattern = rf"@({annotation_names})\s*(?:\(([^)]{{0,500}})\))?"
-    for match in re.finditer(pattern, text):
+    for match in MAPPING_ANNOTATION_RE.finditer(text):
         annotation = match.group(1)
         body = match.group(2) or ""
         quoted = re.findall(r'"([^"]+)"', body)
         constant_refs = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b", body)
-        if not quoted and annotation == "RequestMapping":
+        bare_refs = re.findall(r"(?<!\.)\b[A-Z][A-Z0-9_]{2,}\b", body)
+        if not quoted and not constant_refs and not bare_refs and annotation == "RequestMapping":
             paths.append("@RequestMapping")
         for value in quoted:
-            if value.startswith("/") or annotation != "RequestMapping":
+            if looks_like_api_path(value) or annotation != "RequestMapping":
                 paths.append(value)
         for value in constant_refs:
-            paths.append(value)
+            resolved = resolve_qualified_constant(value, imports, constant_index)
+            if resolved and looks_like_api_path(resolved):
+                paths.append(normalize_api_path(resolved))
+            elif looks_like_path_ref(value):
+                paths.append(value)
+        for value in bare_refs:
+            resolved = resolve_static_constant(value, imports, constant_index)
+            if resolved and looks_like_api_path(resolved):
+                paths.append(normalize_api_path(resolved))
+            elif looks_like_path_ref(value):
+                paths.append(value)
     return sorted(set(paths))
+
+
+def resolve_qualified_constant(ref: str, imports: dict[str, Any], constant_index: dict[str, Any]) -> str | None:
+    by_fq_name = constant_index.get("by_fq_name", {})
+    by_simple_ref = constant_index.get("by_simple_ref", {})
+    if ref in by_fq_name:
+        return by_fq_name[ref]
+
+    class_ref, const_name = ref.rsplit(".", 1)
+    imported_class = imports.get("classes", {}).get(class_ref)
+    if imported_class:
+        value = by_fq_name.get(f"{imported_class}.{const_name}")
+        if value is not None:
+            return value
+
+    simple_values = by_simple_ref.get(ref, [])
+    if len(simple_values) == 1:
+        return simple_values[0]
+    return None
+
+
+def resolve_static_constant(ref: str, imports: dict[str, Any], constant_index: dict[str, Any]) -> str | None:
+    by_fq_name = constant_index.get("by_fq_name", {})
+    static_import = imports.get("static", {}).get(ref)
+    if static_import:
+        return by_fq_name.get(static_import)
+
+    for wildcard_class in imports.get("static_wildcards", []):
+        value = by_fq_name.get(f"{wildcard_class}.{ref}")
+        if value is not None:
+            return value
+    return None
+
+
+def looks_like_api_path(value: str) -> bool:
+    normalized = normalize_api_path(value)
+    return "/" in normalized and not re.fullmatch(r"[0-9._-]+", normalized)
+
+
+def normalize_api_path(value: str) -> str:
+    value = value.strip()
+    if value.startswith("http://") or value.startswith("https://"):
+        return value
+    if value and not value.startswith("/") and "/" in value:
+        value = f"/{value}"
+    value = re.sub(r"(?<!:)//+", "/", value)
+    return value
+
+
+def looks_like_path_ref(ref: str) -> bool:
+    upper = ref.upper()
+    return any(token in upper for token in ("PATH", "URL", "URI", "ENDPOINT")) or upper.startswith("API_") or ".API_" in upper
 
 
 def extract_methods(text: str) -> list[str]:

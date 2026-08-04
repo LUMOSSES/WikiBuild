@@ -45,6 +45,8 @@ WikiLab/{project}/
     decisions/
 ```
 
+The scanners also create `index.md`, `SCHEMA.md`, project overview pages, and evidence-first module entry pages. These pages are navigation aids; they do not replace source verification.
+
 ## Scan Commands
 
 Backend:
@@ -108,6 +110,13 @@ When delegating to a cheaper executor, hand off exactly one ready task plus the 
 4. Process leaf component-group tasks before module rollups.
 5. Process project overview, architecture, concepts, and index pages last.
 6. Keep module pages concise and evidence-backed.
+
+## Current Scanner Notes
+
+- Backend scanning recognizes Spring MVC mapping annotations and custom annotations ending in `Mapping`.
+- Backend scanning resolves common Java string constants such as `ApiPath.X` into concrete `/api/...` paths when possible.
+- Cross-project frontend-to-backend chains are not inferred without explicit service mappings, logs, gateway config, or source review.
+- Large `component-index.json` files should be searched or split before being shown to a model.
 
 ## Safety Table
 
