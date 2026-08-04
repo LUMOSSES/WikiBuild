@@ -1,6 +1,6 @@
 ---
 name: build-wiki
-description: "Build or incrementally update a lightweight WikiLab knowledge base for large Maven/Spring Boot backend projects and Vue/Spark frontend projects. Use when generating project docs, onboarding docs, module maps, architecture docs, machine-readable indexes, or reducing LLM context cost. Chinese triggers: 构建Wiki, 项目知识库, 扫描前端项目, 扫描后端项目, 生成项目文档, 新人入门文档. Produces manifest/module/component/API/route/doc-plan indexes, a shared WikiLab registry, and A2A-friendly documentation tasks."
+description: "构建或增量更新 WikiLab 项目知识库，用机器索引降低大项目上下文开销，支持 Maven/Spring Boot 后端和 Vue/Spark 前端。Use when: 构建Wiki, 项目知识库, 扫描前端项目, 扫描后端项目, 生成项目索引, 降低上下文成本, 模块/API/路由定位, 需求影响分析, 架构梳理, A2A任务拆分, build wiki, reduce repo context cost, create machine-readable project indexes. Produces manifest/module/component/API/route/doc-plan indexes and a shared WikiLab registry."
 ---
 
 # Build Wiki
@@ -106,7 +106,7 @@ python "<skill-dir>/scripts/scan_maven_project.py" --project-config "<skill-dir>
 
 For local private paths, copy `configs/example-projects.json` to `configs/local-projects.json`. Do not commit local mapping files.
 
-For Chinese onboarding or first-use guidance, read `references/quickstart.zh-CN.md`.
+For Chinese usage guidance, read `references/quickstart.zh-CN.md`.
 
 ## Index Contract
 

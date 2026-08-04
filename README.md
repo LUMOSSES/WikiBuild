@@ -13,7 +13,7 @@ It is inspired by CodeWiki-style structured documentation, but it is not a full 
 
 ## 中文快速说明
 
-WikiBuild 是一个轻量级项目知识库 skill，用来扫描 Maven/Spring Boot 后端项目和 Vue/Spark 前端项目，生成 `manifest.json`、`module-map.json`、`api-index.json`、`route-index.json`、`component-index.json`、`doc-plan.json` 等机器索引和入口文档。
+WikiBuild 是一个轻量级项目知识库 skill，用来扫描 Maven/Spring Boot 后端项目和 Vue/Spark 前端项目，生成 `manifest.json`、`module-map.json`、`api-index.json`、`route-index.json`、`component-index.json`、`doc-plan.json` 等机器索引和入口文档，核心目标是降低大项目反复读源码带来的上下文开销。
 
 首次扫描前建议先确认 WikiLab 根目录，例如：
 
@@ -24,7 +24,7 @@ D:\LocalWikiLab
 
 默认不要把生成的 Wiki 放进业务仓库，避免污染项目或误提交内部结构。多个项目可以统一放在同一个 WikiLab 根目录下，由根目录的 `index.md` 和 `_registry.json` 管理。
 
-更详细的中文上手说明见 [references/quickstart.zh-CN.md](references/quickstart.zh-CN.md)。
+更详细的中文使用说明见 [references/quickstart.zh-CN.md](references/quickstart.zh-CN.md)。
 
 ## Supported Repositories
 

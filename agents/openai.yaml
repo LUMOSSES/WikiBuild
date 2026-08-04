@@ -1,4 +1,4 @@
 interface:
   display_name: "Build Wiki"
-  short_description: "Build WikiLab docs, machine indexes, and a shared registry for Maven and Vue/Spark projects."
-  default_prompt: "Use $build-wiki to build or incrementally update this project's WikiLab knowledge base. If this is the first scan, ask where the shared WikiLab root should live."
+  short_description: "用机器索引降低大项目上下文开销，统一管理 Maven/Spring Boot 与 Vue/Spark 项目 WikiLab。"
+  default_prompt: "使用 $build-wiki 构建或增量更新当前项目的 WikiLab 知识库。首次扫描时，先询问共享 WikiLab 根目录放在哪里。"
