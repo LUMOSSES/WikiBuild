@@ -19,6 +19,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from wikibuild_common import (
+    add_location_manifest,
+    add_location_metadata,
+    make_registry_record,
+    resolve_project_config,
+    resolve_wiki_destination,
+    save_default_wiki_root,
+    update_wiki_registry,
+    write_project_pointer,
+)
+
 
 JAVA_SUFFIXES = (".java",)
 CORE_NAME_HINTS = (
@@ -83,10 +94,27 @@ class PomInfo:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", default=".", help="Project root containing pom.xml.")
+    parser.add_argument("--root", help="Project root containing pom.xml.")
+    parser.add_argument("--project-name", help="Wiki project name. Defaults to root artifactId or root folder.")
+    parser.add_argument("--project-config", help="JSON config with local project mappings.")
+    parser.add_argument("--project", help="Project key inside --project-config.")
     parser.add_argument(
         "--wiki-dir",
         help="Wiki output directory. Defaults to ../WikiLab/{artifactId}.",
+    )
+    parser.add_argument(
+        "--wiki-root",
+        help="WikiLab root directory. The project Wiki is written to <wiki-root>/<project-name> unless --wiki-dir is set.",
+    )
+    parser.add_argument(
+        "--save-wiki-root",
+        action="store_true",
+        help="Save the resolved WikiLab root to ~/.wikibuild/config.json for future scans.",
+    )
+    parser.add_argument(
+        "--write-project-pointer",
+        action="store_true",
+        help="Write .wikibuild.json in the project root. Use only after explicit user approval.",
     )
     parser.add_argument(
         "--mode",
@@ -109,16 +137,28 @@ def main() -> int:
     parser.add_argument("--print-summary", action="store_true")
     args = parser.parse_args()
 
-    root = Path(args.root).resolve()
+    config_entry = resolve_project_config(args.project_config, args.project)
+    root = Path(args.root or config_entry.get("root", ".")).resolve()
     pom_path = root / "pom.xml"
     if not pom_path.exists():
         raise SystemExit(f"pom.xml not found: {pom_path}")
 
     root_pom = read_pom(pom_path)
-    project_name = root_pom.artifact_id or root.name
-    wiki_dir = Path(args.wiki_dir).resolve() if args.wiki_dir else root.parent / "WikiLab" / project_name
+    project_name = args.project_name or config_entry.get("wiki_project") or config_entry.get("project_name") or root_pom.artifact_id or root.name
+    destination = resolve_wiki_destination(
+        root=root,
+        project_name=project_name,
+        explicit_wiki_dir=args.wiki_dir,
+        explicit_wiki_root=args.wiki_root,
+        config_wiki_dir=config_entry.get("wiki_dir"),
+        config_wiki_root=config_entry.get("wiki_root"),
+    )
+    wiki_dir = destination.wiki_dir
+    wiki_root = destination.wiki_root
     sources_dir = wiki_dir / "sources"
     sources_dir.mkdir(parents=True, exist_ok=True)
+    saved_config_path = save_default_wiki_root(wiki_root, config_path=destination.config_path) if args.save_wiki_root else None
+    planned_registry_path = wiki_root / "_registry.json"
 
     previous_hashes_path = sources_dir / "file-hashes.json"
     previous_hashes = read_json(previous_hashes_path).get("files", {})
@@ -202,6 +242,7 @@ def main() -> int:
             "type": "backend",
             "root": str(root),
             "wiki_dir": str(wiki_dir),
+            "wiki_root": str(wiki_root),
             "group_id": root_pom.group_id,
             "artifact_id": project_name,
             "version": root_pom.version,
@@ -227,6 +268,12 @@ def main() -> int:
         changed_modules=changed_modules,
         max_candidates=args.max_candidates,
         max_leaf_components=args.max_leaf_components,
+    )
+    add_location_metadata(
+        metadata,
+        destination=destination,
+        registry_path=planned_registry_path,
+        saved_config_path=saved_config_path,
     )
 
     module_map = {
@@ -267,6 +314,9 @@ def main() -> int:
         "generated_at": scan["generated_at"],
         "root": str(root),
         "wiki_dir": str(wiki_dir),
+        "wiki_root": str(wiki_root),
+        "wiki_location_source": destination.source,
+        "wiki_registry": str(planned_registry_path),
         "entrypoint": "index.md",
         "machine_indexes": {
             "module_map": "module-map.json",
@@ -302,6 +352,7 @@ def main() -> int:
             for module in modules
         ],
     }
+    add_location_manifest(manifest, destination=destination, registry_path=planned_registry_path)
 
     write_json(sources_dir / "project-scan.json", scan)
     write_json(wiki_dir / "module-map.json", module_map)
@@ -321,6 +372,31 @@ def main() -> int:
         },
     )
     write_markdown_scaffold(wiki_dir, root, project_name, manifest, modules, api_index, metadata, args.mode)
+    registry_path = update_wiki_registry(
+        wiki_root,
+        make_registry_record(
+            project_name=project_name,
+            project_type="backend",
+            root=root,
+            wiki_dir=wiki_dir,
+            generated_at=scan["generated_at"],
+            mode=args.mode,
+            module_count=len(modules),
+            component_count=sum(module["component_count"] for module in modules),
+            api_path_count=api_index["api_path_count"],
+        ),
+    )
+    pointer_path = (
+        write_project_pointer(
+            root=root,
+            project_name=project_name,
+            project_type="backend",
+            wiki_dir=wiki_dir,
+            registry_path=registry_path,
+        )
+        if args.write_project_pointer
+        else None
+    )
 
     if args.print_summary:
         print(
@@ -328,6 +404,10 @@ def main() -> int:
                 {
                     "project": project_name,
                     "wiki_dir": str(wiki_dir),
+                    "wiki_root": str(wiki_root),
+                    "wiki_location_source": destination.source,
+                    "wiki_registry": str(registry_path),
+                    "project_pointer": str(pointer_path) if pointer_path else None,
                     "module_count": len(modules),
                     "changed_modules": changed_modules,
                     "api_path_count": api_index["api_path_count"],
@@ -1536,7 +1616,7 @@ def read_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError:
         return {}
 

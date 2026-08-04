@@ -7,7 +7,7 @@
       "kind": "frontend",
       "root": "../examples/demo-frontend",
       "wiki_project": "demo-frontend",
-      "wiki_dir": "../WikiLab/demo-frontend",
+      "wiki_root": "../WikiLab",
       "scanner": "scripts/scan_frontend_project.py",
       "framework_hints": ["Vue", "Spark or Vue CLI"]
     },
@@ -16,7 +16,7 @@
       "kind": "backend",
       "root": "../examples/demo-backend",
       "wiki_project": "demo-backend",
-      "wiki_dir": "../WikiLab/demo-backend",
+      "wiki_root": "../WikiLab",
       "scanner": "scripts/scan_maven_project.py",
       "framework_hints": ["Maven", "Spring Boot"]
     }

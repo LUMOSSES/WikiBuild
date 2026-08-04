@@ -11,6 +11,21 @@ It is inspired by CodeWiki-style structured documentation, but it is not a full 
 - Split documentation work into A2A-friendly task plans.
 - Let a strong planner model review work while cheaper executor models handle bounded tasks.
 
+## 中文快速说明
+
+WikiBuild 是一个轻量级项目知识库 skill，用来扫描 Maven/Spring Boot 后端项目和 Vue/Spark 前端项目，生成 `manifest.json`、`module-map.json`、`api-index.json`、`route-index.json`、`component-index.json`、`doc-plan.json` 等机器索引和入口文档。
+
+首次扫描前建议先确认 WikiLab 根目录，例如：
+
+```powershell
+D:\WikiLab
+D:\LocalWikiLab
+```
+
+默认不要把生成的 Wiki 放进业务仓库，避免污染项目或误提交内部结构。多个项目可以统一放在同一个 WikiLab 根目录下，由根目录的 `index.md` 和 `_registry.json` 管理。
+
+更详细的中文上手说明见 [references/quickstart.zh-CN.md](references/quickstart.zh-CN.md)。
+
 ## Supported Repositories
 
 Current scanners are intentionally lightweight and dependency-free:
@@ -25,24 +40,27 @@ Other project types may still be scanned partially, but results should be treate
 For each project, WikiBuild writes a WikiLab directory:
 
 ```text
-WikiLab/{project}/
-  manifest.json
-  module-map.json
-  module-tree.json
-  component-index.json
-  api-index.json
-  route-index.json
-  doc-plan.json
-  metadata.json
-  sources/
-    project-scan.json
-    file-hashes.json
-  wiki/
-    overview/
-    architecture/
-    concepts/
-    modules/
-    decisions/
+WikiLab/
+  index.md
+  _registry.json
+  {project}/
+    manifest.json
+    module-map.json
+    module-tree.json
+    component-index.json
+    api-index.json
+    route-index.json
+    doc-plan.json
+    metadata.json
+    sources/
+      project-scan.json
+      file-hashes.json
+    wiki/
+      overview/
+      architecture/
+      concepts/
+      modules/
+      decisions/
 ```
 
 The large JSON files are not meant to be pasted into a model wholesale. Search them first, then read only the relevant entries.
@@ -54,20 +72,26 @@ Clone this repository and run a scanner directly.
 Backend:
 
 ```bash
-python scripts/scan_maven_project.py --root /path/to/backend-repo --wiki-dir /path/to/WikiLab/backend-repo --mode full --print-summary
+python scripts/scan_maven_project.py --root /path/to/backend-repo --wiki-root /path/to/WikiLab --mode full --print-summary
 ```
 
 Frontend:
 
 ```bash
-python scripts/scan_frontend_project.py --root /path/to/frontend-repo --wiki-dir /path/to/WikiLab/frontend-repo --mode full --print-summary
+python scripts/scan_frontend_project.py --root /path/to/frontend-repo --wiki-root /path/to/WikiLab --mode full --print-summary
 ```
 
 Incremental update:
 
 ```bash
-python scripts/scan_maven_project.py --root /path/to/backend-repo --wiki-dir /path/to/WikiLab/backend-repo --mode changed-only --print-summary
-python scripts/scan_frontend_project.py --root /path/to/frontend-repo --wiki-dir /path/to/WikiLab/frontend-repo --mode changed-only --print-summary
+python scripts/scan_maven_project.py --root /path/to/backend-repo --wiki-root /path/to/WikiLab --mode changed-only --print-summary
+python scripts/scan_frontend_project.py --root /path/to/frontend-repo --wiki-root /path/to/WikiLab --mode changed-only --print-summary
+```
+
+Save a confirmed local default WikiLab root:
+
+```bash
+python scripts/scan_maven_project.py --root /path/to/backend-repo --wiki-root /path/to/WikiLab --save-wiki-root --mode full --print-summary
 ```
 
 ## Project Config
@@ -82,6 +106,7 @@ Then run:
 
 ```bash
 python scripts/scan_frontend_project.py --project-config configs/local-projects.json --project demo-frontend --mode changed-only --print-summary
+python scripts/scan_maven_project.py --project-config configs/local-projects.json --project demo-backend --mode changed-only --print-summary
 ```
 
 `configs/local*.json` is ignored by git.
@@ -92,6 +117,8 @@ python scripts/scan_frontend_project.py --project-config configs/local-projects.
 - Backend scanner resolves common Java string constants such as `ApiPath.X` and `ApiPathConstants.X` into concrete `/api/...` paths when possible.
 - Frontend scanner extracts route paths, API request strings, component/page/store/API service roles, imports, and external package hints.
 - Both scanners generate lightweight Markdown entry pages under `wiki/modules/` plus project overview/schema pages.
+- Both scanners maintain `WikiLab/index.md` and `WikiLab/_registry.json` for multi-project discovery.
+- `--write-project-pointer` can create `.wikibuild.json` in a project root, but only use it after explicit approval because it touches the business repository.
 
 ## Install As A Skill
 
@@ -141,3 +168,5 @@ This is useful when a large repository would otherwise force every model call to
 Do not commit generated WikiLab directories for private projects. They may contain business structure, API names, and architectural details.
 
 Do not commit `configs/local*.json`; keep local paths and private project names out of public repositories.
+
+If you enable `.wikibuild.json` in a business repository, add it to that repository's `.gitignore` unless the team intentionally wants to version the pointer.

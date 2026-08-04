@@ -17,6 +17,17 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from wikibuild_common import (
+    add_location_manifest,
+    add_location_metadata,
+    make_registry_record,
+    resolve_project_config,
+    resolve_wiki_destination,
+    save_default_wiki_root,
+    update_wiki_registry,
+    write_project_pointer,
+)
+
 
 SOURCE_SUFFIXES = (".vue", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
 ROOT_CONFIG_FILES = (
@@ -49,9 +60,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", help="Frontend project root containing package.json.")
     parser.add_argument("--wiki-dir", help="Wiki output directory.")
+    parser.add_argument(
+        "--wiki-root",
+        help="WikiLab root directory. The project Wiki is written to <wiki-root>/<project-name> unless --wiki-dir is set.",
+    )
     parser.add_argument("--project-name", help="Wiki project name. Defaults to package name or root folder.")
     parser.add_argument("--project-config", help="JSON config with local project mappings.")
     parser.add_argument("--project", help="Project key inside --project-config.")
+    parser.add_argument(
+        "--save-wiki-root",
+        action="store_true",
+        help="Save the resolved WikiLab root to ~/.wikibuild/config.json for future scans.",
+    )
+    parser.add_argument(
+        "--write-project-pointer",
+        action="store_true",
+        help="Write .wikibuild.json in the project root. Use only after explicit user approval.",
+    )
     parser.add_argument(
         "--mode",
         choices=("full", "changed-only"),
@@ -73,16 +98,27 @@ def main() -> int:
     parser.add_argument("--print-summary", action="store_true")
     args = parser.parse_args()
 
-    config_entry = resolve_config_entry(args)
+    config_entry = resolve_project_config(args.project_config, args.project)
     root = Path(args.root or config_entry.get("root", ".")).resolve()
     if not (root / "package.json").exists():
         raise SystemExit(f"package.json not found: {root / 'package.json'}")
 
     package_info = read_package(root / "package.json")
-    project_name = args.project_name or config_entry.get("wiki_project") or package_info.get("name") or root.name
-    wiki_dir = Path(args.wiki_dir or config_entry.get("wiki_dir") or (root.parent / "WikiLab" / project_name)).resolve()
+    project_name = args.project_name or config_entry.get("wiki_project") or config_entry.get("project_name") or package_info.get("name") or root.name
+    destination = resolve_wiki_destination(
+        root=root,
+        project_name=project_name,
+        explicit_wiki_dir=args.wiki_dir,
+        explicit_wiki_root=args.wiki_root,
+        config_wiki_dir=config_entry.get("wiki_dir"),
+        config_wiki_root=config_entry.get("wiki_root"),
+    )
+    wiki_dir = destination.wiki_dir
+    wiki_root = destination.wiki_root
     sources_dir = wiki_dir / "sources"
     sources_dir.mkdir(parents=True, exist_ok=True)
+    saved_config_path = save_default_wiki_root(wiki_root, config_path=destination.config_path) if args.save_wiki_root else None
+    planned_registry_path = wiki_root / "_registry.json"
 
     previous_hashes_path = sources_dir / "file-hashes.json"
     previous_hashes = read_json(previous_hashes_path).get("files", {})
@@ -117,6 +153,7 @@ def main() -> int:
             "type": "frontend",
             "root": str(root),
             "wiki_dir": str(wiki_dir),
+            "wiki_root": str(wiki_root),
             "name": project_name,
             "package_name": package_info.get("name"),
             "version": package_info.get("version"),
@@ -145,6 +182,12 @@ def main() -> int:
         max_candidates=args.max_candidates,
         max_leaf_components=args.max_leaf_components,
         config_entry=config_entry,
+    )
+    add_location_metadata(
+        metadata,
+        destination=destination,
+        registry_path=planned_registry_path,
+        saved_config_path=saved_config_path,
     )
 
     module_map = {
@@ -185,6 +228,9 @@ def main() -> int:
         "generated_at": generated_at,
         "root": str(root),
         "wiki_dir": str(wiki_dir),
+        "wiki_root": str(wiki_root),
+        "wiki_location_source": destination.source,
+        "wiki_registry": str(planned_registry_path),
         "entrypoint": "index.md",
         "machine_indexes": {
             "module_map": "module-map.json",
@@ -225,6 +271,7 @@ def main() -> int:
             for module in modules
         ],
     }
+    add_location_manifest(manifest, destination=destination, registry_path=planned_registry_path)
 
     write_json(sources_dir / "project-scan.json", scan)
     write_json(wiki_dir / "module-map.json", module_map)
@@ -245,6 +292,32 @@ def main() -> int:
         },
     )
     write_markdown_scaffold(wiki_dir, root, project_name, manifest, modules, route_index, api_index, metadata, args.mode)
+    registry_path = update_wiki_registry(
+        wiki_root,
+        make_registry_record(
+            project_name=project_name,
+            project_type="frontend",
+            root=root,
+            wiki_dir=wiki_dir,
+            generated_at=generated_at,
+            mode=args.mode,
+            module_count=len(modules),
+            component_count=len(facts),
+            route_count=route_index["route_count"],
+            api_path_count=api_index["api_path_count"],
+        ),
+    )
+    pointer_path = (
+        write_project_pointer(
+            root=root,
+            project_name=project_name,
+            project_type="frontend",
+            wiki_dir=wiki_dir,
+            registry_path=registry_path,
+        )
+        if args.write_project_pointer
+        else None
+    )
 
     if args.print_summary:
         print(
@@ -253,6 +326,10 @@ def main() -> int:
                     "project": project_name,
                     "root": str(root),
                     "wiki_dir": str(wiki_dir),
+                    "wiki_root": str(wiki_root),
+                    "wiki_location_source": destination.source,
+                    "wiki_registry": str(registry_path),
+                    "project_pointer": str(pointer_path) if pointer_path else None,
                     "module_count": len(modules),
                     "component_count": len(facts),
                     "route_count": route_index["route_count"],
@@ -266,23 +343,9 @@ def main() -> int:
     return 0
 
 
-def resolve_config_entry(args: argparse.Namespace) -> dict[str, Any]:
-    if not args.project_config:
-        return {}
-    config = read_json(Path(args.project_config))
-    projects = config.get("projects", [])
-    if not args.project:
-        return {}
-    for entry in projects:
-        names = {entry.get("name"), entry.get("source_name"), entry.get("wiki_project")}
-        if args.project in names:
-            return entry
-    raise SystemExit(f"Project {args.project!r} not found in {args.project_config}")
-
-
 def read_package(path: Path) -> dict[str, Any]:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -1346,7 +1409,7 @@ def read_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError:
         return {}
 
