@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import atexit
 import hashlib
 import json
 import os
 import re
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +17,8 @@ from typing import Any
 
 CONFIG_ENV = "WIKIBUILD_CONFIG"
 WIKI_ROOT_ENV = "WIKILAB_HOME"
+DEFAULT_MAX_RUNTIME_SECONDS = 3600
+DEFAULT_MAX_FILE_SIZE_BYTES = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -22,6 +27,130 @@ class WikiDestination:
     wiki_root: Path
     source: str
     config_path: Path
+
+
+class ScanRunGuard:
+    """Own one scan lock and append low-cost progress events."""
+
+    def __init__(
+        self,
+        *,
+        wiki_dir: Path,
+        scanner_name: str,
+        project_name: str,
+        project_type: str,
+        root: Path,
+        max_runtime_seconds: int = DEFAULT_MAX_RUNTIME_SECONDS,
+        stale_lock_seconds: int | None = None,
+    ) -> None:
+        self.wiki_dir = wiki_dir
+        self.scanner_name = scanner_name
+        self.project_name = project_name
+        self.project_type = project_type
+        self.root = root
+        self.max_runtime_seconds = max_runtime_seconds
+        self.stale_lock_seconds = stale_lock_seconds or max(3600, max_runtime_seconds * 2)
+        self.lock_path = wiki_dir / ".wikibuild-scan.lock"
+        self.progress_path = wiki_dir / "scan-progress.jsonl"
+        self.started_monotonic = time.monotonic()
+        self.started_epoch = time.time()
+        self.token = f"{os.getpid()}-{uuid.uuid4().hex}"
+        self.closed = False
+
+    def start(self) -> "ScanRunGuard":
+        self.wiki_dir.mkdir(parents=True, exist_ok=True)
+        self._acquire_lock()
+        atexit.register(self.close, "process-exit")
+        self.progress(
+            "started",
+            max_runtime_seconds=self.max_runtime_seconds,
+            stale_lock_seconds=self.stale_lock_seconds,
+        )
+        return self
+
+    def check_timeout(self, stage: str, **details: Any) -> None:
+        if self.max_runtime_seconds <= 0:
+            return
+        elapsed = time.monotonic() - self.started_monotonic
+        if elapsed <= self.max_runtime_seconds:
+            return
+        self.progress("timeout", stage=stage, elapsed_seconds=round(elapsed, 3), **details)
+        self.close("timeout")
+        raise SystemExit(
+            f"WikiBuild scan exceeded --max-runtime-seconds={self.max_runtime_seconds} "
+            f"at stage {stage!r}; see {self.progress_path}"
+        )
+
+    def progress(self, event: str, **details: Any) -> None:
+        record = {
+            "schema_version": 1,
+            "event": event,
+            "at": now_iso(),
+            "elapsed_seconds": round(time.monotonic() - self.started_monotonic, 3),
+            "scanner": self.scanner_name,
+            "project": self.project_name,
+            "project_type": self.project_type,
+            "root": str(self.root),
+            "pid": os.getpid(),
+        }
+        record.update(details)
+        append_jsonl(self.progress_path, record)
+
+    def close(self, status: str = "completed", **details: Any) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.progress(status, **details)
+        finally:
+            self._release_lock()
+
+    def _acquire_lock(self) -> None:
+        payload = {
+            "schema_version": 1,
+            "token": self.token,
+            "pid": os.getpid(),
+            "scanner": self.scanner_name,
+            "project": self.project_name,
+            "project_type": self.project_type,
+            "root": str(self.root),
+            "started_at": now_iso(),
+            "started_at_epoch": self.started_epoch,
+            "max_runtime_seconds": self.max_runtime_seconds,
+            "stale_lock_seconds": self.stale_lock_seconds,
+            "progress_log": str(self.progress_path),
+        }
+        content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        for _ in range(2):
+            try:
+                fd = os.open(str(self.lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(content)
+                return
+            except FileExistsError:
+                existing = read_json(self.lock_path)
+                started = existing.get("started_at_epoch")
+                age = time.time() - started if isinstance(started, (int, float)) else None
+                if age is not None and age > self.stale_lock_seconds:
+                    try:
+                        self.lock_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    continue
+                raise SystemExit(
+                    "Another WikiBuild scan appears to be running for this Wiki directory. "
+                    f"Lock: {self.lock_path}; progress: {existing.get('progress_log') or self.progress_path}. "
+                    "If the previous scan was killed, remove the lock after confirming no scan is active."
+                )
+
+    def _release_lock(self) -> None:
+        existing = read_json(self.lock_path)
+        if existing.get("token") != self.token:
+            return
+        try:
+            self.lock_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def resolve_project_config(project_config: str | None, project: str | None) -> dict[str, Any]:
@@ -321,6 +450,29 @@ def read_json(path: Path) -> dict[str, Any]:
 def write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def append_jsonl(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def safe_file_digest(path: Path, max_file_size_bytes: int | None = None) -> str:
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return "unreadable"
+    if max_file_size_bytes and max_file_size_bytes > 0 and size > max_file_size_bytes:
+        return f"skipped-large-file:{size}"
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return "unreadable"
+    return digest.hexdigest()
 
 
 def now_iso() -> str:

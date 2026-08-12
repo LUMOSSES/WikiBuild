@@ -15,6 +15,8 @@ Build a lightweight WikiLab knowledge base for a backend or frontend repository.
 4. Treat scanner output as facts, not business conclusions.
 5. Verify important claims against source before editing code or making strong statements.
 6. Write `.wikibuild.json` in a project root only when the user explicitly approves `--write-project-pointer`.
+7. Do not wrap scanner execution in extra parallel Python workers unless the user explicitly asks for parallel orchestration.
+8. Keep the default runtime guard enabled; only use `--max-runtime-seconds 0` after explicit user approval.
 
 ## Project Types
 
@@ -91,6 +93,12 @@ python "<skill-dir>/scripts/scan_maven_project.py" --root "<project-root>" --wik
 python "<skill-dir>/scripts/scan_frontend_project.py" --root "<project-root>" --wiki-root "<wikilab-root>" --mode changed-only --print-summary
 ```
 
+Runtime safety options:
+
+```bash
+python "<skill-dir>/scripts/scan_maven_project.py" --root "<project-root>" --wiki-root "<wikilab-root>" --max-runtime-seconds 3600 --max-file-size-bytes 1000000 --print-summary
+```
+
 Save a confirmed default WikiLab root:
 
 ```bash
@@ -153,6 +161,8 @@ When delegating to a cheaper executor, hand off exactly one ready task plus the 
 - Cross-project frontend-to-backend chains are not inferred without explicit service mappings, logs, gateway config, or source review.
 - Large `component-index.json` files should be searched or split before being shown to a model.
 - Both scanners maintain `WikiLab/_registry.json` and `WikiLab/index.md` for multi-project discovery.
+- Both scanners create `.wikibuild-scan.lock` and `scan-progress.jsonl` in the project Wiki directory during a scan.
+- Both scanners abort after `--max-runtime-seconds` by default and skip source files larger than `--max-file-size-bytes`.
 
 ## Safety Table
 
@@ -162,4 +172,5 @@ When delegating to a cheaper executor, hand off exactly one ready task plus the 
 | Run scanner scripts | Run `mvn`, `gradle`, `npm`, `pnpm`, `yarn`, deployment commands |
 | Write under the WikiLab output directory | Write temporary files into the project source tree |
 | Write `.wikibuild.json` only with explicit approval | Create project pointer files by default |
+| Keep scanner lock/runtime guards enabled | Spawn unmanaged background workers |
 | Search JSON indexes before source | Treat scanner facts as full business truth |

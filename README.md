@@ -88,6 +88,12 @@ python scripts/scan_maven_project.py --root /path/to/backend-repo --wiki-root /p
 python scripts/scan_frontend_project.py --root /path/to/frontend-repo --wiki-root /path/to/WikiLab --mode changed-only --print-summary
 ```
 
+Runtime guard example:
+
+```bash
+python scripts/scan_maven_project.py --root /path/to/backend-repo --wiki-root /path/to/WikiLab --max-runtime-seconds 3600 --max-file-size-bytes 1000000 --print-summary
+```
+
 Save a confirmed local default WikiLab root:
 
 ```bash
@@ -118,6 +124,7 @@ python scripts/scan_maven_project.py --project-config configs/local-projects.jso
 - Frontend scanner extracts route paths, API request strings, component/page/store/API service roles, imports, and external package hints.
 - Both scanners generate lightweight Markdown entry pages under `wiki/modules/` plus project overview/schema pages.
 - Both scanners maintain `WikiLab/index.md` and `WikiLab/_registry.json` for multi-project discovery.
+- Both scanners use `.wikibuild-scan.lock`, `scan-progress.jsonl`, `--max-runtime-seconds`, and `--max-file-size-bytes` to avoid runaway background scans.
 - `--write-project-pointer` can create `.wikibuild.json` in a project root, but only use it after explicit approval because it touches the business repository.
 
 ## Install As A Skill

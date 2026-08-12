@@ -100,6 +100,28 @@ python scripts\scan_frontend_project.py `
   --print-summary
 ```
 
+## 运行防护
+
+扫描器默认启用以下防护：
+
+- `.wikibuild-scan.lock`：同一个项目 Wiki 目录只允许一个扫描进程。
+- `scan-progress.jsonl`：记录 started、configured、module-scanned、completed、timeout 等进度事件。
+- `--max-runtime-seconds 3600`：默认 60 分钟超时退出，避免后台空转。
+- `--max-file-size-bytes 1000000`：默认跳过超大源码文件，避免异常文件拖慢扫描。
+
+示例：
+
+```powershell
+python scripts\scan_maven_project.py `
+  --root D:\work\demo-backend `
+  --wiki-root D:\WikiLab `
+  --max-runtime-seconds 3600 `
+  --max-file-size-bytes 1000000 `
+  --print-summary
+```
+
+如果看到锁文件但确认没有扫描进程在运行，可以删除该项目 Wiki 目录下的 `.wikibuild-scan.lock` 后重试。
+
 ## 多项目统一管理
 
 如果多个项目都使用同一个 `--wiki-root D:\WikiLab`，目录会变成：
@@ -139,10 +161,11 @@ D:\WikiLab\
 1. 判断项目类型：有 `pom.xml` 用后端扫描器，有 `package.json` 用前端扫描器。
 2. 如果没有明确 Wiki 位置，先问用户 WikiLab 根目录放哪。
 3. 用户确认后，第一次扫描使用 `--wiki-root`，需要复用默认位置时加 `--save-wiki-root`。
-4. 扫描后先读 WikiLab 根目录的 `_registry.json` 或 `index.md`。
-5. 进入具体项目后，先读 `manifest.json` 和 `module-map.json`。
-6. 查页面用 `route-index.json`，查接口用 `api-index.json`，查类/组件用 `component-index.json`。
-7. 不要整本 JSON 全文塞给模型，先搜索关键词，再读命中的条目。
+4. 不要额外用 `python -` 或自写 worker 包一层并行扫描，除非用户明确要求。
+5. 扫描后先读 WikiLab 根目录的 `_registry.json` 或 `index.md`。
+6. 进入具体项目后，先读 `manifest.json` 和 `module-map.json`。
+7. 查页面用 `route-index.json`，查接口用 `api-index.json`，查类/组件用 `component-index.json`。
+8. 不要整本 JSON 全文塞给模型，先搜索关键词，再读命中的条目。
 
 ## 常见问题
 

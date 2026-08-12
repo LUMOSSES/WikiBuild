@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import hashlib
 import json
 import os
 import re
@@ -20,11 +19,15 @@ from pathlib import Path
 from typing import Any
 
 from wikibuild_common import (
+    DEFAULT_MAX_FILE_SIZE_BYTES,
+    DEFAULT_MAX_RUNTIME_SECONDS,
+    ScanRunGuard,
     add_location_manifest,
     add_location_metadata,
     make_registry_record,
     resolve_project_config,
     resolve_wiki_destination,
+    safe_file_digest,
     save_default_wiki_root,
     update_wiki_registry,
     write_project_pointer,
@@ -134,6 +137,23 @@ def main() -> int:
         default=24,
         help="Split module documentation tasks into component groups above this size.",
     )
+    parser.add_argument(
+        "--max-runtime-seconds",
+        type=int,
+        default=DEFAULT_MAX_RUNTIME_SECONDS,
+        help="Abort the scan after this many wall-clock seconds. Use 0 to disable.",
+    )
+    parser.add_argument(
+        "--stale-lock-seconds",
+        type=int,
+        help="Treat an existing scan lock older than this many seconds as stale.",
+    )
+    parser.add_argument(
+        "--max-file-size-bytes",
+        type=int,
+        default=DEFAULT_MAX_FILE_SIZE_BYTES,
+        help="Skip Java source files larger than this many bytes. Use 0 to disable.",
+    )
     parser.add_argument("--print-summary", action="store_true")
     args = parser.parse_args()
 
@@ -159,6 +179,16 @@ def main() -> int:
     sources_dir.mkdir(parents=True, exist_ok=True)
     saved_config_path = save_default_wiki_root(wiki_root, config_path=destination.config_path) if args.save_wiki_root else None
     planned_registry_path = wiki_root / "_registry.json"
+    guard = ScanRunGuard(
+        wiki_dir=wiki_dir,
+        scanner_name="scan_maven_project",
+        project_name=project_name,
+        project_type="backend",
+        root=root,
+        max_runtime_seconds=args.max_runtime_seconds,
+        stale_lock_seconds=args.stale_lock_seconds,
+    ).start()
+    guard.progress("configured", wiki_root=str(wiki_root), mode=args.mode)
 
     previous_hashes_path = sources_dir / "file-hashes.json"
     previous_hashes = read_json(previous_hashes_path).get("files", {})
@@ -166,20 +196,25 @@ def main() -> int:
     module_specs = []
     all_java_files: list[Path] = []
     for module_name in root_pom.modules:
+        guard.check_timeout("collect-module-files", module=module_name)
         module_path = root / module_name
         module_pom = read_pom(module_path / "pom.xml") if (module_path / "pom.xml").exists() else empty_pom(module_path / "pom.xml", module_name)
-        java_files = collect_java_files(module_path)
+        java_files = collect_java_files(module_path, guard=guard)
         module_specs.append((module_name, module_path, module_pom, java_files))
         all_java_files.extend(java_files)
+        guard.progress("module-files-collected", module=module_name, java_file_count=len(java_files))
 
-    constant_index = build_string_constant_index(root, all_java_files)
+    guard.check_timeout("build-string-constant-index", java_file_count=len(all_java_files))
+    constant_index = build_string_constant_index(root, all_java_files, args.max_file_size_bytes, guard=guard)
+    guard.progress("string-constant-index-built", constant_count=len(constant_index))
 
     modules = []
     current_hashes: dict[str, str] = {}
     changed_modules: list[str] = []
 
     for module_name, module_path, module_pom, java_files in module_specs:
-        class_facts = [scan_java_file(root, path, constant_index) for path in java_files]
+        guard.check_timeout("scan-module", module=module_name, java_file_count=len(java_files))
+        class_facts = [scan_java_file(root, path, constant_index, args.max_file_size_bytes) for path in java_files]
         class_facts = [fact for fact in class_facts if fact]
         class_facts = [attach_component_id(module_name, fact) for fact in class_facts]
         candidates = select_core_candidates(class_facts, args.max_candidates)
@@ -189,7 +224,7 @@ def main() -> int:
             if not path.exists() or path.is_dir():
                 continue
             rel = to_posix(path.relative_to(root))
-            digest = sha256_file(path)
+            digest = sha256_file(path, args.max_file_size_bytes)
             current_hashes[rel] = digest
             if previous_hashes.get(rel) != digest:
                 module_changed = True
@@ -233,7 +268,15 @@ def main() -> int:
                 "wiki_page": f"wiki/modules/{safe_page_name(module_name)}.md",
             }
         )
+        guard.progress(
+            "module-scanned",
+            module=module_name,
+            component_count=len(class_facts),
+            api_path_count=len(collect_api_paths(class_facts)),
+            changed=module_changed,
+        )
 
+    guard.check_timeout("build-indexes")
     scan = {
         "schema_version": 1,
         "generated_at": now_iso(),
@@ -275,6 +318,13 @@ def main() -> int:
         registry_path=planned_registry_path,
         saved_config_path=saved_config_path,
     )
+    metadata["safety"] = {
+        "max_runtime_seconds": args.max_runtime_seconds,
+        "stale_lock_seconds": guard.stale_lock_seconds,
+        "max_file_size_bytes": args.max_file_size_bytes,
+        "lock_path": str(guard.lock_path),
+        "progress_log": str(guard.progress_path),
+    }
 
     module_map = {
         "schema_version": 1,
@@ -372,6 +422,7 @@ def main() -> int:
         },
     )
     write_markdown_scaffold(wiki_dir, root, project_name, manifest, modules, api_index, metadata, args.mode)
+    guard.check_timeout("update-registry")
     registry_path = update_wiki_registry(
         wiki_root,
         make_registry_record(
@@ -397,6 +448,12 @@ def main() -> int:
         if args.write_project_pointer
         else None
     )
+    guard.close(
+        "completed",
+        module_count=len(modules),
+        api_path_count=api_index["api_path_count"],
+        changed_module_count=len(changed_modules),
+    )
 
     if args.print_summary:
         print(
@@ -407,6 +464,7 @@ def main() -> int:
                     "wiki_root": str(wiki_root),
                     "wiki_location_source": destination.source,
                     "wiki_registry": str(registry_path),
+                    "progress_log": str(guard.progress_path),
                     "project_pointer": str(pointer_path) if pointer_path else None,
                     "module_count": len(modules),
                     "changed_modules": changed_modules,
@@ -467,9 +525,11 @@ def empty_pom(path: Path, module_name: str) -> PomInfo:
     return PomInfo(path, "", module_name, "", "", [], {}, [])
 
 
-def collect_java_files(module_path: Path) -> list[Path]:
+def collect_java_files(module_path: Path, guard: ScanRunGuard | None = None) -> list[Path]:
     files: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(module_path):
+        if guard is not None:
+            guard.check_timeout("walk-java-files", directory=str(Path(dirpath)))
         dirnames[:] = [name for name in dirnames if name not in IGNORE_DIRS]
         current = Path(dirpath)
         for filename in filenames:
@@ -491,8 +551,10 @@ def strip_ns(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def scan_java_file(root: Path, path: Path, constant_index: dict[str, Any]) -> dict[str, Any] | None:
+def scan_java_file(root: Path, path: Path, constant_index: dict[str, Any], max_file_size_bytes: int) -> dict[str, Any] | None:
     try:
+        if max_file_size_bytes > 0 and path.stat().st_size > max_file_size_bytes:
+            return None
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
@@ -520,12 +582,21 @@ def scan_java_file(root: Path, path: Path, constant_index: dict[str, Any]) -> di
     }
 
 
-def build_string_constant_index(root: Path, java_files: list[Path]) -> dict[str, Any]:
+def build_string_constant_index(
+    root: Path,
+    java_files: list[Path],
+    max_file_size_bytes: int,
+    guard: ScanRunGuard | None = None,
+) -> dict[str, Any]:
     raw_by_class: dict[str, dict[str, str]] = {}
     simple_by_class: dict[str, str] = {}
 
     for path in [item for item in java_files if is_probable_constant_file(item)]:
+        if guard is not None:
+            guard.check_timeout("read-string-constant-file", file=to_posix(path.relative_to(root)))
         try:
+            if max_file_size_bytes > 0 and path.stat().st_size > max_file_size_bytes:
+                continue
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
@@ -977,11 +1048,15 @@ def build_metadata(
         "generated_at": generated_at,
         "generator": {
             "name": "build-wiki.scan_maven_project",
-            "version": 3,
+            "version": 4,
             "capabilities": [
                 "maven-module-scan",
                 "custom-mapping-scan",
                 "java-string-constant-resolution",
+                "scan-lock",
+                "runtime-timeout",
+                "progress-log",
+                "large-file-skip",
                 "component-index",
                 "api-index",
                 "module-tree",
@@ -1604,12 +1679,8 @@ def safe_page_name(value: str) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff.-]+", "-", value, flags=re.UNICODE).strip("-") or "module"
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def sha256_file(path: Path, max_file_size_bytes: int | None = None) -> str:
+    return safe_file_digest(path, max_file_size_bytes)
 
 
 def read_json(path: Path) -> dict[str, Any]:
